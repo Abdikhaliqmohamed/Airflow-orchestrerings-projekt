@@ -1,0 +1,133 @@
+x-superset-user: &superset-user root
+x-superset-volumes: &superset-volumes
+  # /app/pythonpath_docker will be appended to the PYTHONPATH in the final container
+  - ./docker:/app/docker
+#  - ./superset:/app/superset
+  - ./superset_config.py:/app/pythonpath/superset_config.py
+  - ./superset_home:/app/superset_home
+
+services:
+  db:
+    container_name: postgres_container
+    # Brug et gyldigt Postgres image-tag
+    image: postgres:14
+    ports:
+      - 5001:5432
+    environment:
+      POSTGRES_DB: db
+      POSTGRES_USER: db_user
+      POSTGRES_PASSWORD: db_password
+    # Bind-mount: hostdir:containerdir
+    volumes:
+      - ./postgres/data:/var/lib/postgresql/data
+      - ./postgres/superset_init.sql:/docker-entrypoint-initdb.d/superset_init.sql:ro
+      - ./postgres/airflow_init.sql:/docker-entrypoint-initdb.d/airflow_init.sql:ro
+    networks:
+      - my-network
+
+  af:
+    container_name: airflow_container
+    image: apache/airflow:2.10.4
+    platform: linux/arm64
+    ports:
+     - 8001:8080
+    environment:
+     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "postgresql+psycopg2://airflow:airflow@db:5432/airflow_db"
+     AIRFLOW__WEBSERVER__SECRET_KEY: "abdi123"
+     AIRFLOW__WEBSERVER__CSRF_ENABLED: "False"
+    volumes:
+     - ./airflow/dags:/opt/airflow/dags
+     - ./api-request:/opt/airflow/api-request
+     - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+     - '111'
+    depends_on:
+     - db
+    networks:
+     - my-network
+    command: ["airflow", "standalone"]
+
+  dbt:
+    build:
+      context: ./docker/dbt
+      dockerfile: Dockerfile
+    image: local/dbt-postgres:1.9.0-arm64
+    platform: linux/arm64
+    container_name: dbt_container
+    entrypoint: ["tail", "-f", "/dev/null"]   # <-- OVERSKRIVER ALTING
+    volumes:
+      - ./dbt/my_project:/usr/app
+    working_dir: /usr/app
+    environment:
+     DBT_PROFILES_DIR: /root/.dbt
+    depends_on:
+     - db
+    networks:
+      - my-network
+  # Ingen command – entrypoint er nok
+
+  superset:
+    image: apache/superset:4.0.1
+    platform: linux/arm64
+    container_name: superset_app
+    restart: unless-stopped
+    ports:
+      - 8088:8088
+    user: root
+    volumes:
+      - ./superset_home:/app/superset_home
+      - ./superset_config.py:/app/pythonpath/superset_config.py
+    environment:
+      SUPERSET_DATABASE_URI: postgresql+psycopg2://db_user:db_password@db:5432/db
+      SUPERSET_SECRET_KEY: uH3qJkL9wPmZ8rYxV2bN5cE7aS1dF4gT6hJ8kQ0
+    networks:
+      - my-network
+    depends_on:
+      - db
+      - redis
+
+  superset-init:
+    image: apache/superset:4.0.1
+    platform: linux/arm64
+    container_name: superset_init
+    user: root
+    volumes:
+      - ./superset_home:/app/superset_home
+      - ./superset_config.py:/app/pythonpath/superset_config.py
+    environment:
+      SUPERSET_DATABASE_URI: postgresql+psycopg2://db_user:db_password@db:5432/db
+      SUPERSET_SECRET_KEY: uH3qJkL9wPmZ8rYxV2bN5cE7aS1dF4gT6hJ8kQ0
+    depends_on:
+      db:
+        condition: service_started
+      redis:
+        condition: service_started
+    networks:
+      - my-network
+    entrypoint: >
+      bash -c "
+      superset fab create-admin --username admin --firstname Superset --lastname Admin --email admin@superset.com --password admin || true &&
+      superset db upgrade &&
+      superset init
+      "
+    healthcheck:
+      disable: true
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    platform: linux/arm64
+    volumes:
+      - redis:/data
+    networks:
+     - my-network
+
+networks:
+  my-network:
+    driver: bridge
+
+volumes:
+  redis:
+    external: false
+  postgres_data:
+    external: false
